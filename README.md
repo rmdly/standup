@@ -20,3 +20,23 @@ standup report              -> what to say at the morning meeting
 standup log 14              -> the last 14 days
 standup edit                -> open the log in your editor
 ```
+
+Everything lives in one markdown file, `~/worklog.md`, so it stays readable
+without me. Point `WORKLOG` somewhere else if you'd rather.
+
+## Getting it
+
+There's nothing to install. Drop the script somewhere on your `PATH`:
+
+```bash
+ln -s "$PWD/bin/standup" ~/.local/bin/standup
+```
+
+## Tests
+
+```bash
+ruby test/standup_test.rb
+```
+
+They run the real script against a throwaway worklog, so they can't touch
+yours.
