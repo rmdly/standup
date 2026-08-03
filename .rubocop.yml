@@ -1,0 +1,21 @@
+AllCops:
+  TargetRubyVersion: 3.2
+  NewCops: enable
+
+Style/Documentation:
+  Enabled: false
+
+# One file is the whole point.
+Style/OneClassPerFile:
+  Enabled: false
+
+# CLI is a pile of small rendering methods.
+Metrics/ClassLength:
+  Max: 170
+
+# Command dispatch is one branch per command.
+Metrics/CyclomaticComplexity:
+  Max: 10
+
+Metrics/MethodLength:
+  Max: 15

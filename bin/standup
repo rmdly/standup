@@ -1,0 +1,343 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'date'
+
+PROGRAM = File.basename($PROGRAM_NAME)
+BOXES   = { open: ' ', done: 'x', dropped: '-' }.freeze
+STATES  = BOXES.invert.freeze
+
+module Paint
+  extend self
+
+  def bold(text)   = wrap(text, 1)
+  def dim(text)    = wrap(text, 2)
+  def green(text)  = wrap(text, 32)
+  def yellow(text) = wrap(text, 33)
+
+  private
+
+  def wrap(text, code) = color? ? "\e[#{code}m#{text}\e[0m" : text.to_s
+
+  def color? = $stdout.tty? && !ENV.key?('NO_COLOR')
+end
+
+module Dates
+  def self.pretty(date) = date.strftime('%a %-d %b')
+
+  def self.heading(date) = date.strftime('%Y-%m-%d %a')
+end
+
+Item = Data.define(:state, :text, :line) do
+  def open?    = state == :open
+  def done?    = state == :done
+  def dropped? = state == :dropped
+
+  def to_markdown = "- [#{BOXES.fetch(state)}] #{text}"
+end
+
+Day = Data.define(:date, :items, :heading_line) do
+  def done_items = items.select(&:done?)
+  def open_items = items.select(&:open?)
+  def worked? = items.any?(&:done?)
+  def empty? = items.empty?
+  def label = Dates.pretty(date)
+end
+
+Row = Data.define(:item, :day) do
+  def carried? = day.date < Date.today
+end
+
+class Worklog
+  HEADING = /\A##\s+(\d{4}-\d{2}-\d{2})/
+  ENTRY   = /\A-\s+\[([ xX-])\]\s+(.*)\z/
+
+  attr_reader :path
+
+  def initialize(path)
+    @path = path
+  end
+
+  def days = @days ||= parse
+
+  def board = carried_rows + todays_rows
+
+  def recorded_days = days.reject(&:empty?)
+
+  def active_days(within:, limit: 3)
+    days.select { |day| day.worked? && day.date.between?(Date.today - within, Date.today - 1) }
+        .last(limit)
+  end
+
+  def add(text, state:)
+    lines = read
+    lines = ['# Worklog', ''] if lines.empty?
+    entry = Item.new(state:, text:, line: nil).to_markdown
+
+    if (day = today)
+      lines.insert(insertion_point(lines, day), entry)
+    else
+      lines << '' unless lines.last.to_s.empty?
+      lines.push("## #{Dates.heading(Date.today)}", '', entry)
+    end
+
+    write(lines)
+  end
+
+  def mark(items, state)
+    lines = read
+    items.each { |item| lines[item.line] = item.with(state:).to_markdown }
+    write(lines)
+  end
+
+  private
+
+  def today = days.find { |day| day.date == Date.today }
+
+  def carried_rows
+    days.select { |day| day.date < Date.today }
+        .flat_map { |day| day.open_items.map { |item| Row.new(item:, day:) } }
+  end
+
+  def todays_rows
+    return [] unless (day = today)
+
+    day.items.map { |item| Row.new(item:, day:) }
+  end
+
+  def insertion_point(lines, day)
+    return day.items.map(&:line).max + 1 unless day.empty?
+
+    point = day.heading_line + 1
+    point += 1 while lines[point].to_s.strip.empty?
+    point
+  end
+
+  def parse
+    collected = []
+
+    read.each_with_index do |line, number|
+      if (heading = HEADING.match(line))
+        collected << day_from(heading, number)
+      elsif (entry = ENTRY.match(line)) && collected.any?
+        collected.last[:items] << item_from(entry, number)
+      end
+    end
+
+    collected.map { |day| Day.new(**day) }.sort_by(&:date)
+  end
+
+  def day_from(match, number) = { date: Date.parse(match[1]), heading_line: number, items: [] }
+
+  def item_from(match, number)
+    Item.new(state: STATES.fetch(match[1].downcase), text: match[2].strip, line: number)
+  end
+
+  def read = File.exist?(path) ? File.readlines(path, chomp: true) : []
+
+  def write(lines)
+    File.write(path, "#{lines.join("\n").rstrip}\n")
+    @days = nil
+  end
+end
+
+class CLI
+  include Paint
+
+  ALIASES = { 'n' => 'note', 'd' => 'done', 'e' => 'edit',
+              'r' => 'report', 's' => 'report', 'standup' => 'report',
+              '-h' => 'help', '--help' => 'help' }.freeze
+
+  COMMANDS = {
+    '' => 'today, plus anything still open',
+    '<text>' => 'add a task to today',
+    'add <text>' => 'same, when the text starts with a command word',
+    'note <text>' => 'log something you have already done',
+    'd <n> [n...]' => 'mark done',
+    'drop <n> [n...]' => 'give up on a task',
+    'report [days]' => 'what to say at the morning meeting',
+    'log [days]' => 'recent history',
+    'edit' => 'open the log in your editor'
+  }.freeze
+
+  def initialize(worklog)
+    @worklog = worklog
+  end
+
+  def run(argv)
+    command, *rest = argv
+    return status if command.nil?
+
+    case ALIASES.fetch(command, command)
+    when 'add'     then add(rest, state: :open)
+    when 'note'    then add(rest, state: :done)
+    when 'done'    then mark(rest, :done)
+    when 'drop'    then mark(rest, :dropped)
+    when 'report'  then report(rest)
+    when 'log'     then history(rest)
+    when 'edit'    then edit
+    when 'help'    then usage
+    else add(argv, state: :open)
+    end
+  end
+
+  private
+
+  def status
+    rows = @worklog.board
+
+    heading Dates.pretty(Date.today)
+    if rows.empty?
+      puts dim("  nothing yet — add something with:  #{PROGRAM} <what you are doing>")
+    else
+      rows.each_with_index { |row, index| puts entry_line(row, index + 1) }
+    end
+    blank
+    puts dim("  #{tally(rows)}")
+    blank
+  end
+
+  def add(words, state:)
+    text = words.join(' ').strip
+    abort 'nothing to add' if text.empty?
+
+    @worklog.add(text, state:)
+    puts "#{state == :done ? green('logged ') : green('added  ')} #{text}"
+  end
+
+  def mark(args, state)
+    numbers = numbers_in(args, state)
+    rows = @worklog.board
+    abort 'nothing on the board yet' if rows.empty?
+
+    items = numbers.filter_map { |number| target(rows, number, state) }
+    @worklog.mark(items, state)
+    items.each { |item| puts "#{stamp(state)} #{item.text}" }
+  end
+
+  def report(args)
+    window = count(args, default: 7)
+    recent = @worklog.active_days(within: window)
+
+    heading 'Standup'
+    return nothing_logged(window) if recent.empty?
+
+    recent.each { |day| report_day(day) }
+    outstanding
+    puts dim("  Anything missing? Log it after the fact with:  #{PROGRAM} note <what you did>")
+    blank
+  end
+
+  def history(args)
+    days = @worklog.recorded_days.last(count(args, default: 7))
+    abort 'worklog is empty' if days.empty?
+
+    blank
+    days.each do |day|
+      puts bold(day.label)
+      day.items.each { |item| puts "  #{marker(item)}  #{body(item)}" }
+      blank
+    end
+  end
+
+  def edit = system(ENV['EDITOR'] || fallback_editor, @worklog.path)
+
+  def report_day(day)
+    puts "  #{bold(day.label)}"
+    day.done_items.each { |item| puts "    #{green('done')}  #{item.text}" }
+    blank
+  end
+
+  def outstanding
+    rows = @worklog.board.select { |row| row.item.open? }
+
+    section('Still open', rows.select(&:carried?)) do |row|
+      "#{row.item.text} #{dim("(since #{Dates.pretty(row.day.date)})")}"
+    end
+    section('Today', rows.reject(&:carried?)) { |row| row.item.text }
+  end
+
+  def section(title, rows)
+    return if rows.empty?
+
+    puts "  #{bold(title)}"
+    rows.each { |row| puts "    -     #{yield(row)}" }
+    blank
+  end
+
+  def numbers_in(args, state)
+    numbers = args.map { |arg| Integer(arg, exception: false) }
+    abort numbers_expected(state) if numbers.empty? || numbers.any?(&:nil?)
+
+    numbers.uniq
+  end
+
+  def target(rows, number, state)
+    row = rows[number - 1] if number.positive?
+    return warn("#{yellow('skipped')} #{number} — no such item") if row.nil?
+    return puts("#{dim('already')} #{row.item.text}") if row.item.state == state
+
+    row.item
+  end
+
+  def nothing_logged(window)
+    puts "  #{yellow('Nothing logged')} in the last #{window} days."
+    puts dim('  Did something you never wrote down? Log it after the fact:')
+    puts dim("    #{PROGRAM} note reviewed a pull request")
+    blank
+  end
+
+  def entry_line(row, number)
+    since = row.carried? ? dim("  (open since #{Dates.pretty(row.day.date)})") : ''
+    "  #{number.to_s.rjust(2)}  #{marker(row.item)}  #{body(row.item)}#{since}"
+  end
+
+  def marker(item)
+    return green('done') if item.done?
+    return dim('----') if item.dropped?
+
+    '   -'
+  end
+
+  def body(item) = item.open? ? item.text : dim(item.text)
+
+  def tally(rows)
+    done = rows.count { |row| !row.carried? && row.item.done? }
+    "#{done} done today, #{rows.count { |row| row.item.open? }} still open"
+  end
+
+  def stamp(state) = state == :done ? green('done   ') : yellow('dropped')
+
+  def numbers_expected(state)
+    command = state == :done ? 'd' : 'drop'
+    "usage: #{PROGRAM} #{command} <number> [number...]   (run `#{PROGRAM}` to see numbers)"
+  end
+
+  def count(args, default:) = Integer(args.first.to_s, exception: false) || default
+
+  def fallback_editor
+    directories = ENV.fetch('PATH', '').split(File::PATH_SEPARATOR)
+    directories.any? { |dir| File.executable?(File.join(dir, 'zed')) } ? 'zed' : 'nano'
+  end
+
+  def heading(text)
+    blank
+    puts bold(text)
+    blank
+  end
+
+  def blank = puts
+
+  def usage
+    rows = COMMANDS.map { |args, description| ["#{PROGRAM} #{args}".rstrip, description] }
+    width = rows.map { |invocation, _| invocation.length }.max
+
+    heading "#{PROGRAM} — a work log that doubles as a to-do list"
+    rows.each { |invocation, description| puts "  #{bold(invocation.ljust(width))}   #{description}" }
+    blank
+    puts "Stored as markdown in #{@worklog.path}"
+    blank
+  end
+end
+
+CLI.new(Worklog.new(ENV.fetch('WORKLOG', File.join(Dir.home, 'worklog.md')))).run(ARGV)
